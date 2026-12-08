@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from wox_plugin import (
     ActionContext,
@@ -29,8 +29,10 @@ from wox_plugin import (
     QueryRefinementOption,
     QueryRefinementType,
     QueryResponse,
+    QueryResultRestore,
     RefreshQueryParam,
     RegisterPluginToolOption,
+    RestoreQueryResultRequest,
     Result,
     ResultAction,
     ToolbarMsg,
@@ -267,6 +269,7 @@ class UnsplashPlugin(Plugin):
         self.featured_error: UnsplashAPIError | None = None
         self.featured_loaded = False
         self.featured_query_ctx: Context | None = None
+        self._photo_cache: dict[str, dict[str, Any]] = {}
 
     async def init(self, ctx: Context, init_params: PluginInitParams) -> None:
         self.api = init_params.api
@@ -420,7 +423,7 @@ class UnsplashPlugin(Plugin):
     async def _set_wallpaper_tool(self, ctx: Context, option: InvokePluginToolHandlerOption) -> InvokePluginToolHandlerResult:
         try:
             photo_id = option.arguments["photo_id"]
-            if not photo_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for char in photo_id):
+            if not self._is_valid_photo_id(photo_id):
                 raise ValueError("Invalid Unsplash photo ID")
             access_key = (await self.api.get_setting(ctx, "access_key")).strip()
             if not access_key:
@@ -521,8 +524,48 @@ class UnsplashPlugin(Plugin):
         value = (await self.api.get_setting(ctx, key)).strip().lower()
         return value if value in allowed else default
 
+    @staticmethod
+    def _is_valid_photo_id(photo_id: str) -> bool:
+        return bool(photo_id) and all(char in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for char in photo_id)
+
+    def _cache_photo(self, photo_id: str, photo: dict[str, Any]) -> None:
+        if not photo_id:
+            return
+        self._photo_cache.pop(photo_id, None)
+        self._photo_cache[photo_id] = photo
+        while len(self._photo_cache) > 200:
+            self._photo_cache.pop(next(iter(self._photo_cache)))
+
+    def _find_cached_photo(self, photo_id: str) -> Optional[dict[str, Any]]:
+        if photo_id in self._photo_cache:
+            return self._photo_cache[photo_id]
+        for photo in (*self.latest_wallpapers, *self.popular_wallpapers):
+            if str(photo.get("id", "")).strip() == photo_id:
+                return photo
+        return None
+
+    async def restore_query_result(self, ctx: Context, request: RestoreQueryResultRequest) -> Optional[Result]:
+        photo_id = (request.data.get("id") or request.identity_key).strip()
+        if not self._is_valid_photo_id(photo_id):
+            return None
+
+        photo = self._find_cached_photo(photo_id)
+        if photo is None:
+            access_key = (await self.api.get_setting(ctx, "access_key")).strip()
+            if not access_key:
+                raise ValueError("Unsplash Access Key is required")
+            try:
+                photo = await self.client.get_photo(access_key, photo_id)
+            except UnsplashAPIError as error:
+                if error.status_code == 404:
+                    return None
+                raise
+
+        return await self._photo_result(ctx, photo)
+
     async def _photo_result(self, ctx: Context, photo: dict[str, Any], group: str = "", group_score: float = 0) -> Result:
-        photo_id = str(photo.get("id", ""))
+        photo_id = str(photo.get("id", "")).strip()
+        self._cache_photo(photo_id, photo)
         urls = self._dict(photo.get("urls"))
         links = self._dict(photo.get("links"))
         user = self._dict(photo.get("user"))
@@ -540,6 +583,7 @@ class UnsplashPlugin(Plugin):
 
         return Result(
             id=photo_id,
+            identity_key=photo_id,
             title=description,
             sub_title=subtitle,
             icon=WoxImage.new_url(thumb_url) if thumb_url else WoxImage.new_relative("images/app.png"),
@@ -547,6 +591,7 @@ class UnsplashPlugin(Plugin):
             score=100,
             group=group,
             group_score=group_score,
+            restore=QueryResultRestore(data={"id": photo_id}) if photo_id else None,
             actions=[
                 ResultAction(
                     name="i18n:action_set_wallpaper",

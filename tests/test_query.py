@@ -14,7 +14,9 @@ from wox_plugin import (
     QueryElement,
     QueryEnv,
     QueryHint,
+    QueryResultRestore,
     QueryType,
+    RestoreQueryResultRequest,
     Selection,
     WoxImageType,
     WoxPreviewType,
@@ -445,6 +447,8 @@ class TestUnsplashPlugin(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 1)
         result = results[0]
         self.assertEqual(result.id, "photo-1")
+        self.assertEqual(result.identity_key, "photo-1")
+        self.assertEqual(result.restore, QueryResultRestore(data={"id": "photo-1"}))
         self.assertEqual(result.icon.image_type, WoxImageType.URL)
         self.assertEqual(result.icon.image_data, "https://images.unsplash.com/thumb.jpg")
         self.assertIn("Photo by Ada Lovelace on Unsplash", result.sub_title)
@@ -521,6 +525,48 @@ class TestUnsplashPlugin(unittest.IsolatedAsyncioTestCase):
                 ["Downloading wallpaper...", "Setting wallpaper..."],
             )
             self.assertEqual(api.cleared_toolbar_messages, ["unsplash-wallpaper-photo-1"])
+
+    async def test_restore_metadata_and_restore_query_result(self):
+        client = FakeUnsplashClient([sample_photo()])
+        client.get_photo = AsyncMock(return_value=sample_photo())
+        plugin = UnsplashPlugin(client=client, start_background_refresh=False)
+        api = FakeAPI({"access_key": "abc123"})
+        ctx = Context.new()
+        await plugin.init(ctx, PluginInitParams(api=api, plugin_directory="."))
+
+        # Prompt/loading/empty/error results omit restore metadata
+        loading = await plugin.query(ctx, make_query(""))
+        self.assertIsNone(loading.results[0].restore)
+        empty = await plugin.query(ctx, make_command_query("search", ""))
+        self.assertIsNone(empty.results[0].restore)
+        api.settings["access_key"] = ""
+        no_key = await plugin.query(ctx, make_query(""))
+        self.assertIsNone(no_key.results[0].restore)
+
+        # Cold restore fetches photo via API and reconstructs actions
+        api.settings["access_key"] = "abc123"
+        restored = await plugin.restore_query_result(
+            ctx,
+            RestoreQueryResultRequest(identity_key="photo-1", data={"id": "photo-1"}),
+        )
+        self.assertIsNotNone(restored)
+        assert restored is not None
+        self.assertEqual(restored.identity_key, "photo-1")
+        self.assertEqual(restored.restore, QueryResultRestore(data={"id": "photo-1"}))
+        self.assertEqual(len(restored.actions), 2)
+        client.get_photo.assert_awaited_once_with("abc123", "photo-1")
+
+        # Invalid or 404 photo returns None; transient API failure raises
+        self.assertIsNone(
+            await plugin.restore_query_result(ctx, RestoreQueryResultRequest(identity_key="../bad", data={"id": "../bad"}))
+        )
+        client.get_photo = AsyncMock(side_effect=UnsplashAPIError(404, "Not Found"))
+        self.assertIsNone(
+            await plugin.restore_query_result(ctx, RestoreQueryResultRequest(identity_key="missing-id", data={"id": "missing-id"}))
+        )
+        client.get_photo = AsyncMock(side_effect=UnsplashAPIError(429, "Rate limited"))
+        with self.assertRaises(UnsplashAPIError):
+            await plugin.restore_query_result(ctx, RestoreQueryResultRequest(identity_key="rate-id", data={"id": "rate-id"}))
 
 
 class TestUnsplashClient(unittest.IsolatedAsyncioTestCase):

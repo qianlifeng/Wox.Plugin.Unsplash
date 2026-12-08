@@ -24,7 +24,7 @@ class TestManifestI18n(unittest.TestCase):
         self.assertTrue(element["Required"])
         self.assertNotIn("Tools", self.manifest)
         for filename in ("pyproject.toml", "Makefile"):
-            self.assertIn("wox-plugin==0.0.89", (ROOT / filename).read_text(encoding="utf-8"))
+            self.assertIn("wox-plugin==0.0.102", (ROOT / filename).read_text(encoding="utf-8"))
 
     def test_manifest_contains_english_and_chinese_translations(self):
         i18n = self.manifest["I18n"]
