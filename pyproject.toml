@@ -1,6 +1,6 @@
 [project]
 name = "wox-plugin-unsplash"
-version = "0.0.1"
+version = "0.0.3"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["wox-plugin==0.0.102"]

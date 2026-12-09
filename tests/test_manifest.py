@@ -16,7 +16,7 @@ class TestManifestI18n(unittest.TestCase):
         self.assertEqual(self.manifest["Description"], "i18n:plugin_description")
 
     def test_new_capabilities_require_current_sdk_and_wox(self):
-        self.assertEqual(self.manifest["MinWoxVersion"], "2.4.5")
+        self.assertEqual(self.manifest["MinWoxVersion"], "2.5.2")
         command = self.manifest["Commands"][0]
         self.assertEqual(command["Command"], "search")
         element = command["QueryHint"]["Elements"][0]

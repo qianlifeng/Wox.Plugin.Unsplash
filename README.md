@@ -4,7 +4,7 @@ Search Unsplash photos from Wox and set the selected image as your desktop wallp
 
 # Install
 
-Requires Wox 2.4.5 or later.
+Requires Wox 2.5.2 or later.
 
 ```
 wpm install Unsplash
