@@ -9,6 +9,8 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
+from threading import Lock
+from time import monotonic, time
 from typing import Any, Callable, Optional
 
 from wox_plugin import (
@@ -58,8 +60,36 @@ OPEN_SVG = (
 APP_DIR_NAME = "Wox.Plugin.Unsplash"
 DEFAULT_RESULTS_PER_PAGE = 12
 FEATURED_REFRESH_INTERVAL_SECONDS = 30 * 60
+HOME_CATEGORY_TTL_SECONDS = 6 * 60 * 60
+HOME_COLUMNS = 4
+HOME_CATEGORY_BATCH_SIZE = 4
+SEARCH_REQUEST_RESERVE = 10
+QUOTA_PAUSE_SECONDS = 60 * 60
+TOPIC_ORDERS = ("latest", "popular")
 VALID_ORIENTATIONS = {"landscape", "portrait", "squarish"}
 VALID_CONTENT_FILTERS = {"low", "high"}
+WALLPAPER_CATEGORIES = {
+    "mountains": "mountain landscape",
+    "forest": "forest wallpaper",
+    "ocean": "ocean waves",
+    "sunset": "sunset landscape",
+    "stars": "milky way night sky",
+    "aurora": "northern lights",
+    "space": "space wallpaper",
+    "flowers": "flower wallpaper",
+    "wildlife": "wildlife photography",
+    "city": "city skyline at night",
+    "architecture": "modern architecture",
+    "travel": "travel landscape",
+    "cars": "sports car wallpaper",
+    "minimalist": "minimalist wallpaper",
+    "abstract": "abstract wallpaper",
+    "gradient": "gradient background",
+    "3d": "3d render",
+    "illustration": "digital illustration",
+    "dark": "dark wallpaper",
+    "monochrome": "black and white landscape",
+}
 
 
 class UnsplashAPIError(Exception):
@@ -71,6 +101,53 @@ class UnsplashAPIError(Exception):
 class UnsplashClient:
     def __init__(self, opener: Callable[..., Any] | None = None):
         self.opener = opener or urllib.request.urlopen
+        self._quota_lock = Lock()
+        self._last_low_quota = 0.0
+        self._pause_path: Path | None = None
+        self.category_pause_until = 0.0
+
+    def load_quota_pause(self, folder: Path | None) -> None:
+        # Wox unloads idle plugins. Remember only the pause deadline, never the Access Key.
+        if folder:
+            self._pause_path = folder / "category-pause"
+            try:
+                deadline = float(self._pause_path.read_text(encoding="ascii"))
+                now = time()
+                if now < deadline <= now + QUOTA_PAUSE_SECONDS:
+                    self.category_pause_until = deadline
+            except (OSError, ValueError):
+                pass
+
+    def _observe_quota(self, headers: Any, started: float, status: int = 200) -> None:
+        if status == 429:
+            remaining = 0
+        else:
+            raw = next((value for key, value in (headers or {}).items() if key.lower() == "x-ratelimit-remaining"), None)
+            if raw is None:
+                return
+            try:
+                remaining = int(raw)
+            except (TypeError, ValueError):
+                return
+
+        # Responses from one concurrent batch can arrive out of order. Only a request
+        # started after the low reading can establish that the quota has recovered.
+        with self._quota_lock:
+            if remaining < SEARCH_REQUEST_RESERVE + HOME_CATEGORY_BATCH_SIZE:
+                self._last_low_quota = monotonic()
+                self.category_pause_until = time() + QUOTA_PAUSE_SECONDS
+            elif self.category_pause_until and started > self._last_low_quota:
+                self.category_pause_until = 0
+            else:
+                return
+            if self._pause_path:
+                try:
+                    if self.category_pause_until:
+                        self._pause_path.write_text(str(self.category_pause_until), encoding="ascii")
+                    else:
+                        self._pause_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     async def search_photos(
         self,
@@ -141,10 +218,13 @@ class UnsplashClient:
         )
 
         def do_request() -> dict[str, Any]:
+            started = monotonic()
             try:
                 with self.opener(request, timeout=15) as response:
+                    self._observe_quota(getattr(response, "headers", None), started)
                     raw = response.read().decode("utf-8")
             except urllib.error.HTTPError as error:
+                self._observe_quota(error.headers, started, error.code)
                 raise UnsplashAPIError(error.code, error.reason) from error
             except urllib.error.URLError as error:
                 raise UnsplashAPIError(0, str(error.reason)) from error
@@ -181,6 +261,70 @@ class ImageDownloader:
         return await asyncio.to_thread(do_download)
 
 
+PhotoGroups = dict[str, list[dict[str, Any]]]
+
+
+def _compact_photo(photo: dict[str, Any]) -> dict[str, Any]:
+    # Keep the shape used by _photo_result, including attribution and download tracking.
+    def pick(data: Any, *keys: str) -> dict[str, str]:
+        if not isinstance(data, dict):
+            return {}
+        return {key: data[key] for key in keys if isinstance(data.get(key), str)}
+
+    user = photo.get("user")
+    user = user if isinstance(user, dict) else {}
+    return {
+        "id": photo["id"],
+        "description": photo.get("description") or photo.get("alt_description"),
+        "urls": pick(photo.get("urls"), "thumb", "regular", "full"),
+        "links": pick(photo.get("links"), "html", "download_location"),
+        "user": {**pick(user, "name"), "links": pick(user.get("links"), "html")},
+    }
+
+
+def _read_home_cache(path: Path | None, names: tuple[str, ...]) -> tuple[dict[str, float], PhotoGroups]:
+    if path is None:
+        return {}, {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        groups: PhotoGroups = {}
+        for name in names:
+            photos = data["groups"].get(name, [])
+            if isinstance(photos, list):
+                valid = [p for p in photos if isinstance(p, dict) and p.get("id") and isinstance(p.get("urls"), dict)]
+                if valid:
+                    groups[name] = valid
+        if not groups:
+            return {}, {}
+        if "updated_at" in data:
+            updated_at = float(data["updated_at"])
+        else:
+            # Legacy category files stored a six-hour expiry. Migration must not renew their age.
+            updated_at = min(path.stat().st_mtime, float(data["expires"]) - HOME_CATEGORY_TTL_SECONDS)
+            _write_home_cache(path, updated_at, groups)
+        # Older files and topic lists use a single timestamp. A paused category refresh
+        # can contain a mix of new previews, stale previews and groups not yet fetched.
+        updates = data.get("group_updates", dict.fromkeys(names, updated_at))
+        now = time()
+        return {k: float(v) for k, v in updates.items() if k in names and 0 <= float(v) <= now}, groups
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}, {}
+
+
+def _write_home_cache(path: Path, updated_at: float, groups: PhotoGroups, group_updates: dict[str, float] | None = None) -> None:
+    previews = {name: [_compact_photo(photo) for photo in photos if photo.get("id")] for name, photos in groups.items()}
+    data: dict[str, Any] = {"updated_at": updated_at, "groups": previews}
+    if group_updates is not None:
+        data["group_updates"] = group_updates
+    try:
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        temp.replace(path)
+    except OSError:
+        # A read-only or full cache directory should not prevent in-memory browsing.
+        pass
+
+
 def default_download_dir() -> Path:
     system = platform.system()
     if system == "Windows":
@@ -192,13 +336,13 @@ def default_download_dir() -> Path:
     return base / APP_DIR_NAME / "wallpapers"
 
 
-def set_wallpaper_for_platform(image_path: Path) -> None:
+def set_wallpaper_for_platform(image_path: Path, *, interactive: bool = False) -> None:
     system = platform.system()
     if system == "Windows":
         _set_windows_wallpaper(image_path)
         return
     if system == "Darwin":
-        _set_macos_wallpaper(image_path)
+        _set_macos_wallpaper(image_path, interactive=interactive)
         return
     if system == "Linux":
         _set_linux_wallpaper(image_path)
@@ -237,9 +381,23 @@ def _set_windows_wallpaper(image_path: Path) -> None:
         raise RuntimeError("Windows refused to update the wallpaper")
 
 
-def _set_macos_wallpaper(image_path: Path) -> None:
-    script = f'tell application "System Events" to set picture of every desktop to "{image_path.as_posix()}"'
-    subprocess.run(["osascript", "-e", script], check=True)
+MACOS_WALLPAPER_COMMAND = ("osascript", "-l", "JavaScript", str(Path(__file__).with_name("macos_wallpaper.js")))
+
+
+class MacOSDesktopRequired(RuntimeError):
+    pass
+
+
+def _set_macos_wallpaper(image_path: Path, *, interactive: bool) -> None:
+    mode = "interactive" if interactive else "current"
+    result = subprocess.run(
+        [*MACOS_WALLPAPER_COMMAND, mode, str(image_path.resolve())], capture_output=True, text=True, timeout=10, check=True
+    )
+    status = result.stdout.strip()
+    if status == "fullscreen":
+        raise MacOSDesktopRequired("Switch to a regular macOS desktop to set the wallpaper.")
+    if status != "applied":
+        raise RuntimeError("macOS did not confirm the new desktop picture.")
 
 
 def _set_linux_wallpaper(image_path: Path) -> None:
@@ -271,34 +429,104 @@ class UnsplashPlugin(Plugin):
     ):
         self.client = client or UnsplashClient()
         self.downloader = downloader or ImageDownloader()
-        self.wallpaper_setter = wallpaper_setter or set_wallpaper_for_platform
+        self.wallpaper_setter = wallpaper_setter
+        self._wallpaper_lock = asyncio.Lock()
+        self._wallpaper_request = 0
         self.start_background_refresh = start_background_refresh if start_background_refresh is not None else client is None
         self.featured_refresh_interval_seconds = featured_refresh_interval_seconds
+        self._cache_folder: Path | None = None
+        self._topic_path: Path | None = None
+        self._category_path: Path | None = None
+        self._home_options: dict[str, Any] = {}
         self.latest_wallpapers: list[dict[str, Any]] = []
         self.popular_wallpapers: list[dict[str, Any]] = []
         self.featured_refresh_task: asyncio.Task[None] | None = None
+        self.featured_refresh_after = 0.0
         self.featured_error: UnsplashAPIError | None = None
         self.featured_loaded = False
         self.featured_query_ctx: Context | None = None
+        self.category_wallpapers: PhotoGroups = {}
+        self.category_refresh_task: asyncio.Task[None] | None = None
+        self._category_updates: dict[str, float] = {}
+        self._category_retry_after = 0.0
         self._photo_cache: dict[str, dict[str, Any]] = {}
+        self._category_cache: dict[tuple[str, int, str, str], tuple[float, list[dict[str, Any]]]] = {}
 
     async def init(self, ctx: Context, init_params: PluginInitParams) -> None:
         self.api = init_params.api
         await self.api.on_setting_changed(ctx, self._on_setting_changed)
         await self._register_tools(ctx)
-        if self.start_background_refresh and self.featured_refresh_task is None:
-            self.featured_refresh_task = asyncio.create_task(self._refresh_featured_wallpapers_periodically(ctx))
+        folder = await self.api.get_cache_folder(ctx)
+        self._cache_folder = Path(folder) if folder else None
+        if isinstance(self.client, UnsplashClient):
+            await asyncio.to_thread(self.client.load_quota_pause, self._cache_folder)
+        await self._load_home_cache(ctx)
+
+    async def _load_home_cache(self, ctx: Context) -> None:
+        orientation, content_filter, per_page = await asyncio.gather(
+            self._choice_setting(ctx, "orientation", "landscape", VALID_ORIENTATIONS),
+            self._choice_setting(ctx, "content_filter", "low", VALID_CONTENT_FILTERS),
+            self._results_per_page(ctx),
+        )
+        # The topics endpoint has no content_filter parameter.
+        folder = self._cache_folder
+        topic_path = folder / f"topics-{orientation}-{per_page}.json" if folder else None
+        category_path = folder / f"categories-{orientation}-{content_filter}-{per_page}.json" if folder else None
+        topic_cache, category_cache = await asyncio.gather(
+            asyncio.to_thread(_read_home_cache, topic_path, TOPIC_ORDERS),
+            asyncio.to_thread(_read_home_cache, category_path, tuple(WALLPAPER_CATEGORIES)),
+        )
+
+        # Swap settings, paths and photos together so a pending refresh cannot write to a new filter's file.
+        for task in (self.featured_refresh_task, self.category_refresh_task):
+            if task:
+                task.cancel()
+        self.featured_refresh_task = self.category_refresh_task = None
+        self._home_options = {"orientation": orientation, "content_filter": content_filter, "per_page": per_page}
+        self._topic_path, self._category_path = topic_path, category_path
+        updates, topics = topic_cache
+        self.featured_refresh_after = min(updates.values()) + self.featured_refresh_interval_seconds if updates else 0
+        self.latest_wallpapers = topics.get("latest", [])
+        self.popular_wallpapers = topics.get("popular", [])
+        self.featured_loaded = bool(topics)
+        self.featured_error = None
+        self._category_updates, self.category_wallpapers = category_cache
+        self._category_retry_after = 0
 
     async def _on_setting_changed(self, _ctx: Context, _key: str, _value: str) -> None:
-        if self.start_background_refresh and _key in {"access_key", "results_per_page", "orientation"}:
-            asyncio.create_task(self.refresh_featured_wallpaper_cache(_ctx))
-        return None
+        if _key in {"access_key", "results_per_page", "orientation", "content_filter"}:
+            await self._load_home_cache(_ctx)
+            # In-flight searches can finish against the old cache without repopulating this one.
+            self._category_cache = {}
+            await self._refresh_featured_query()
+
+    async def _category_refinement(self, ctx: Context, modifier: str) -> QueryRefinement:
+        values = ["featured", *TOPIC_ORDERS, *WALLPAPER_CATEGORIES]
+        titles = await asyncio.gather(*(self._translation(ctx, f"category_{value}") for value in values))
+        return QueryRefinement(
+            id="category",
+            title=await self._translation(ctx, "wallpaper_category"),
+            type=QueryRefinementType.SINGLE_SELECT,
+            hotkey=f"{modifier}+shift+t",
+            default_value=["featured"],
+            options=[
+                QueryRefinementOption(value=value, title=title, keywords=WALLPAPER_CATEGORIES.get(value, "").split())
+                for value, title in zip(values, titles)
+            ],
+        )
 
     async def query(self, ctx: Context, query: Query) -> QueryResponse:
         self.featured_query_ctx = None
         refinements = []
-        if query.command.strip().lower() == "search":
-            modifier = "cmd" if platform.system() == "Darwin" else "ctrl"
+        modifier = "cmd" if platform.system() == "Darwin" else "ctrl"
+        command = query.command.strip().lower()
+        category = ""
+        if not command and not query.search.strip():
+            refinements.append(await self._category_refinement(ctx, modifier))
+            selected = query.refinements.get("category", "")
+            if selected in WALLPAPER_CATEGORIES or selected in TOPIC_ORDERS:
+                category = selected
+        if command == "search" or category in WALLPAPER_CATEGORIES:
             for key, default, values, hotkey in (
                 ("orientation", "landscape", ("landscape", "portrait", "squarish"), "o"),
                 ("content_filter", "low", ("low", "high"), "h"),
@@ -306,22 +534,26 @@ class UnsplashPlugin(Plugin):
                 refinements.append(
                     QueryRefinement(
                         id=key,
-                        title=f"i18n:setting_{key}_label",
+                        title=await self._translation(ctx, f"setting_{key}_label"),
                         type=QueryRefinementType.SINGLE_SELECT,
                         hotkey=f"{modifier}+{hotkey}",
                         default_value=[await self._choice_setting(ctx, key, default, set(values))],
-                        options=[QueryRefinementOption(value=value, title=f"i18n:{key}_{value}") for value in values],
+                        options=[
+                            QueryRefinementOption(value=value, title=await self._translation(ctx, f"{key}_{value}")) for value in values
+                        ],
                     )
                 )
-        results = await self._query_results(ctx, query)
+        results = await self._query_results(ctx, query, category)
         has_photos = any(result.preview and result.preview.preview_type == WoxPreviewType.IMAGE for result in results)
         return QueryResponse(
             results=results,
             refinements=refinements,
-            layout=QueryLayout(grid_layout=QueryGridLayout(columns=4, item_margin=5, aspect_ratio=1.7777778) if has_photos else None),
+            layout=QueryLayout(
+                grid_layout=QueryGridLayout(columns=HOME_COLUMNS, item_margin=5, aspect_ratio=1.7777778) if has_photos else None
+            ),
         )
 
-    async def _query_results(self, ctx: Context, query: Query) -> list[Result]:
+    async def _query_results(self, ctx: Context, query: Query, category: str) -> list[Result]:
         search_text = query.search.strip()
         if query.query_hint:
             for element in query.query_hint.elements:
@@ -332,8 +564,9 @@ class UnsplashPlugin(Plugin):
         if not access_key:
             return [await self._access_key_result(ctx)]
 
-        command = query.command.strip().lower()
-        if command != "search":
+        if category in WALLPAPER_CATEGORIES:
+            search_text = WALLPAPER_CATEGORIES[category]
+        elif query.command.strip().lower() != "search":
             if query.search.strip():
                 return [
                     await self._localized_message_result(
@@ -342,13 +575,16 @@ class UnsplashPlugin(Plugin):
                         "result_use_search_command_subtitle",
                     )
                 ]
-            return await self._cached_featured_wallpaper_results(ctx)
+            results = await self._cached_featured_wallpaper_results(ctx, category)
+            if self.start_background_refresh:
+                self._schedule_home_refresh(ctx, include_categories=not category)
+            return results
 
         if not search_text:
             return [await self._localized_message_result(ctx, "result_search_title", "result_search_subtitle")]
 
         try:
-            photos = await self._search_photos(ctx, search_text, query.refinements)
+            photos = await self._search_photos(ctx, search_text, query.refinements, cache_category=bool(category))
         except UnsplashAPIError as error:
             return [await self._api_error_result(ctx, error)]
 
@@ -358,15 +594,19 @@ class UnsplashPlugin(Plugin):
                     ctx,
                     "result_no_photos_found_title",
                     "result_no_photos_found_subtitle",
-                    query=search_text,
+                    query=await self._translation(ctx, f"category_{category}") if category else search_text,
                 )
             ]
 
-        return [await self._photo_result(ctx, photo) for photo in photos]
+        group = f"i18n:category_{category}" if category else ""
+        return [await self._photo_result(ctx, photo, group=group) for photo in photos]
 
-    async def _search_photos(self, ctx: Context, search_text: str, options: dict[str, Any]) -> list[dict[str, Any]]:
+    async def _search_photos(
+        self, ctx: Context, search_text: str, options: dict[str, Any], *, cache_category: bool = False
+    ) -> list[dict[str, Any]]:
         if not search_text.strip():
             raise ValueError("Search keywords must not be empty")
+        cache = self._category_cache if cache_category else None
         access_key = (await self.api.get_setting(ctx, "access_key")).strip()
         if not access_key:
             raise ValueError("Unsplash Access Key is required")
@@ -375,14 +615,24 @@ class UnsplashPlugin(Plugin):
             ("orientation", "landscape", VALID_ORIENTATIONS),
             ("content_filter", "low", VALID_CONTENT_FILTERS),
         ):
-            value = options.get(key, await self._choice_setting(ctx, key, default, allowed))
+            value = options.get(key)
             choices[key] = value if value in allowed else await self._choice_setting(ctx, key, default, allowed)
-        return await self.client.search_photos(
+        per_page = options["per_page"] if "per_page" in options else await self._results_per_page(ctx)
+        cache_key = (search_text, per_page, choices["orientation"], choices["content_filter"])
+        if cache is not None:
+            cached = cache.get(cache_key)
+            if cached and monotonic() < cached[0]:
+                return cached[1]
+
+        photos = await self.client.search_photos(
             access_key=access_key,
             query=search_text.strip(),
-            per_page=options.get("per_page", await self._results_per_page(ctx)),
+            per_page=per_page,
             **choices,
         )
+        if cache is not None and photos:
+            cache[cache_key] = (monotonic() + self.featured_refresh_interval_seconds, photos)
+        return photos
 
     async def _register_tools(self, ctx: Context) -> None:
         for name, properties, required, output, handler, read_only in (
@@ -447,81 +697,144 @@ class UnsplashPlugin(Plugin):
                 self._dict(photo.get("urls")).get("full", ""),
                 self._dict(photo.get("links")).get("download_location", ""),
             )
-            await asyncio.to_thread(self.wallpaper_setter, image_path)
+            await asyncio.to_thread(self.wallpaper_setter or set_wallpaper_for_platform, image_path)
             return InvokePluginToolHandlerResult(output={"path": str(image_path)})
         except Exception as error:
             return InvokePluginToolHandlerResult(error=PluginToolError(code="EXECUTION_FAILED", message=str(error)))
 
-    async def _cached_featured_wallpaper_results(self, ctx: Context) -> list[Result]:
+    def _due_categories(self, now: float) -> list[str]:
+        if now < self._category_retry_after:
+            return []
+        return [
+            name
+            for name in WALLPAPER_CATEGORIES
+            if name not in self._category_updates or now - self._category_updates[name] >= HOME_CATEGORY_TTL_SECONDS
+        ]
+
+    def _schedule_home_refresh(self, ctx: Context, *, include_categories: bool) -> None:
+        # Refresh on use only. A fresh cache needs neither an API request nor a background timer.
+        now = time()
+        if now >= self.featured_refresh_after and (not self.featured_refresh_task or self.featured_refresh_task.done()):
+            self.featured_refresh_task = asyncio.create_task(self.refresh_featured_wallpaper_cache(ctx))
+        if include_categories and self._due_categories(now) and (not self.category_refresh_task or self.category_refresh_task.done()):
+            self.category_refresh_task = asyncio.create_task(self.refresh_category_wallpaper_cache(ctx))
+
+    async def _cached_featured_wallpaper_results(self, ctx: Context, category: str) -> list[Result]:
         self.featured_query_ctx = ctx
-        if not self.latest_wallpapers and not self.popular_wallpapers:
-            if self.featured_error:
-                return [await self._api_error_result(ctx, self.featured_error)]
-            if self.featured_loaded:
-                return [
-                    await self._localized_message_result(
-                        ctx,
-                        "result_no_photos_found_title",
-                        "result_no_photos_found_subtitle",
-                        query="wallpapers",
-                    )
-                ]
+        topics = {"latest": self.latest_wallpapers, "popular": self.popular_wallpapers}
+        if category:
+            photos = topics[category]
+            if photos:
+                if time() < self.featured_refresh_after:
+                    self.featured_query_ctx = None
+                return [await self._photo_result(ctx, photo, group=f"i18n:group_{category}_wallpapers") for photo in photos]
+        elif self.featured_loaded or self.featured_error or any(topics.values()) or self.category_wallpapers:
+            groups = [(f"i18n:group_{order}_wallpapers", photos) for order, photos in topics.items()]
+            groups.extend((f"i18n:category_{name}", self.category_wallpapers.get(name, [])) for name in WALLPAPER_CATEGORIES)
+            results = []
+            seen = set()
+            for index, (group, photos) in enumerate(groups):
+                count = 0
+                for photo in photos:
+                    photo_id = str(photo.get("id") or "").strip()
+                    if not self._is_valid_photo_id(photo_id) or photo_id in seen:
+                        continue
+                    seen.add(photo_id)
+                    results.append(await self._photo_result(ctx, photo, group=group, group_score=len(groups) - index))
+                    count += 1
+                    if count == HOME_COLUMNS:
+                        break
+            if results:
+                return results
+
+        if self.featured_error:
+            return [await self._api_error_result(ctx, self.featured_error)]
+        if self.featured_loaded:
             return [
                 await self._localized_message_result(
                     ctx,
-                    "result_featured_loading_title",
-                    "result_featured_loading_subtitle",
+                    "result_no_photos_found_title",
+                    "result_no_photos_found_subtitle",
+                    query="wallpapers",
                 )
             ]
+        return [await self._localized_message_result(ctx, "result_featured_loading_title", "result_featured_loading_subtitle")]
 
-        results = [
-            await self._photo_result(ctx, photo, group="i18n:group_latest_wallpapers", group_score=200) for photo in self.latest_wallpapers
-        ]
-        results.extend(
-            [
-                await self._photo_result(ctx, photo, group="i18n:group_popular_wallpapers", group_score=100)
-                for photo in self.popular_wallpapers
-            ]
-        )
-        return results
+    async def _refresh_featured_query(self) -> None:
+        query_ctx = self.featured_query_ctx
+        self.featured_query_ctx = None
+        if query_ctx is not None:
+            await self.api.refresh_query(query_ctx, RefreshQueryParam(preserve_selected_index=True))
+
+    async def refresh_category_wallpaper_cache(self, ctx: Context) -> None:
+        # Check for an API failure before spending up to 20 more requests.
+        if self.featured_refresh_task and not self.featured_refresh_task.done():
+            await self.featured_refresh_task
+        if self.featured_error:
+            return
+
+        options = self._home_options
+        names = self._due_categories(time())
+        refreshed = False
+        for start in range(0, len(names), HOME_CATEGORY_BATCH_SIZE):
+            # Only speculative overview requests use this gate. Explicit searches always run.
+            if time() < getattr(self.client, "category_pause_until", 0):
+                break
+            batch = names[start : start + HOME_CATEGORY_BATCH_SIZE]
+            responses = await asyncio.gather(
+                *(self._search_photos(ctx, WALLPAPER_CATEGORIES[name], options, cache_category=True) for name in batch),
+                return_exceptions=True,
+            )
+            batch_updated = False
+            stop = False
+            for name, photos in zip(batch, responses):
+                if isinstance(photos, UnsplashAPIError) and photos.status_code in {401, 403, 429}:
+                    stop = True
+                if isinstance(photos, list) and photos:
+                    # Keep a spare row so a duplicate from an earlier group can be replaced.
+                    self.category_wallpapers[name] = photos[: HOME_COLUMNS * 2]
+                    self._category_updates[name] = time()
+                    batch_updated = True
+                elif not isinstance(photos, UnsplashAPIError) or photos.status_code != 429:
+                    self._category_retry_after = time() + self.featured_refresh_interval_seconds
+            if batch_updated:
+                refreshed = True
+                await self._refresh_featured_query()
+            if stop:
+                break
+
+        if self._category_path and refreshed:
+            await asyncio.to_thread(_write_home_cache, self._category_path, time(), self.category_wallpapers, self._category_updates)
 
     async def refresh_featured_wallpaper_cache(self, ctx: Context) -> None:
         access_key = (await self.api.get_setting(ctx, "access_key")).strip()
         if not access_key:
             return
 
+        topics: PhotoGroups = {}
         try:
-            latest = await self.client.topic_photos(
-                access_key=access_key,
-                topic="wallpapers",
-                per_page=await self._results_per_page(ctx),
-                orientation=await self._choice_setting(ctx, "orientation", "landscape", VALID_ORIENTATIONS),
-                order_by="latest",
-            )
-            popular = await self.client.topic_photos(
-                access_key=access_key,
-                topic="wallpapers",
-                per_page=await self._results_per_page(ctx),
-                orientation=await self._choice_setting(ctx, "orientation", "landscape", VALID_ORIENTATIONS),
-                order_by="popular",
-            )
+            for order in TOPIC_ORDERS:
+                topics[order] = await self.client.topic_photos(
+                    access_key=access_key,
+                    topic="wallpapers",
+                    per_page=self._home_options["per_page"],
+                    orientation=self._home_options["orientation"],
+                    order_by=order,
+                )
         except UnsplashAPIError as error:
             self.featured_error = error
+            self.featured_refresh_after = time() + 60
         else:
             self.featured_error = None
             self.featured_loaded = True
-            self.latest_wallpapers = latest
-            self.popular_wallpapers = popular
+            self.latest_wallpapers = topics["latest"]
+            self.popular_wallpapers = topics["popular"]
+            updated_at = time()
+            self.featured_refresh_after = updated_at + self.featured_refresh_interval_seconds
+            if self._topic_path:
+                await asyncio.to_thread(_write_home_cache, self._topic_path, updated_at, topics)
 
-        query_ctx = self.featured_query_ctx
-        self.featured_query_ctx = None
-        if query_ctx is not None:
-            await self.api.refresh_query(query_ctx, RefreshQueryParam(preserve_selected_index=True))
-
-    async def _refresh_featured_wallpapers_periodically(self, ctx: Context) -> None:
-        while True:
-            await self.refresh_featured_wallpaper_cache(ctx)
-            await asyncio.sleep(60 if self.featured_error else self.featured_refresh_interval_seconds)
+        await self._refresh_featured_query()
 
     async def _results_per_page(self, ctx: Context) -> int:
         raw = (await self.api.get_setting(ctx, "results_per_page")).strip()
@@ -638,6 +951,8 @@ class UnsplashPlugin(Plugin):
             return
 
         toolbar_msg_id = f"unsplash-wallpaper-{photo_id or 'current'}"
+        self._wallpaper_request += 1
+        request = self._wallpaper_request
         try:
             await self._show_wallpaper_status(
                 ctx,
@@ -647,6 +962,9 @@ class UnsplashPlugin(Plugin):
                 indeterminate=True,
             )
             image_path = await self._download_wallpaper(ctx, access_key, photo_id, full_url, download_location)
+            if request != self._wallpaper_request:
+                await self.api.clear_toolbar_msg(ctx, toolbar_msg_id)
+                return
             await self._show_wallpaper_status(
                 ctx,
                 toolbar_msg_id,
@@ -654,15 +972,26 @@ class UnsplashPlugin(Plugin):
                 progress=75,
                 indeterminate=True,
             )
-            await asyncio.to_thread(self.wallpaper_setter, image_path)
+            # Serialize desktop changes, and skip downloads superseded by a newer selection.
+            async with self._wallpaper_lock:
+                if request == self._wallpaper_request:
+                    if self.wallpaper_setter:
+                        await asyncio.to_thread(self.wallpaper_setter, image_path)
+                    else:
+                        await asyncio.to_thread(set_wallpaper_for_platform, image_path, interactive=True)
         except Exception as error:
-            message = await self._translation(ctx, "toolbar_failed_set_wallpaper", error=error)
+            if request != self._wallpaper_request:
+                await self.api.clear_toolbar_msg(ctx, toolbar_msg_id)
+                return
+            detail = await self._translation(ctx, "error_macos_desktop_required") if isinstance(error, MacOSDesktopRequired) else str(error)
+            message = await self._translation(ctx, "toolbar_failed_set_wallpaper", error=detail)
             await self._show_wallpaper_status(ctx, toolbar_msg_id, message, progress=100)
             await self.api.notify(ctx, message)
             return
 
         await self.api.clear_toolbar_msg(ctx, toolbar_msg_id)
-        await self.api.notify(ctx, await self._translation(ctx, "notify_wallpaper_updated"))
+        if request == self._wallpaper_request:
+            await self.api.notify(ctx, await self._translation(ctx, "notify_wallpaper_updated"))
 
     async def _download_wallpaper(
         self,
