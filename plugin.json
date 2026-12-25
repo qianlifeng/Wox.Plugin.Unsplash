@@ -12,7 +12,7 @@
   "Runtime": "python",
   "Website": "https://github.com/qianlifeng/Wox.Plugin.Unsplash",
   "Entry": "main.py",
-  "Icon": "relative:images/app.png",
+  "Icon": "relative:images/app.svg",
   "SupportedOS": [
     "windows",
     "linux",

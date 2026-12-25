@@ -910,7 +910,7 @@ class UnsplashPlugin(Plugin):
             identity_key=photo_id,
             title=description,
             sub_title=subtitle,
-            icon=WoxImage.new_url(thumb_url) if thumb_url else WoxImage.new_relative("images/app.png"),
+            icon=WoxImage.new_url(thumb_url) if thumb_url else WoxImage.new_relative("images/app.svg"),
             preview=WoxPreview(preview_type=WoxPreviewType.IMAGE, preview_data=f"url:{regular_url}"),
             score=100,
             group=group,
@@ -1021,7 +1021,7 @@ class UnsplashPlugin(Plugin):
             ToolbarMsg(
                 id=toolbar_msg_id,
                 title=title,
-                icon=WoxImage.new_relative("images/app.png"),
+                icon=WoxImage.new_relative("images/app.svg"),
                 progress=progress,
                 indeterminate=indeterminate,
             ),
@@ -1040,7 +1040,7 @@ class UnsplashPlugin(Plugin):
         return Result(
             title="i18n:result_access_key_title",
             sub_title="i18n:result_access_key_subtitle",
-            icon=WoxImage.new_relative("images/app.png"),
+            icon=WoxImage.new_relative("images/app.svg"),
             score=100,
         )
 
@@ -1064,7 +1064,7 @@ class UnsplashPlugin(Plugin):
         return Result(
             title=title,
             sub_title=subtitle,
-            icon=WoxImage.new_relative("images/app.png"),
+            icon=WoxImage.new_relative("images/app.svg"),
             score=100,
         )
 
