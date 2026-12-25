@@ -44,6 +44,17 @@ from wox_plugin import (
 UNSPLASH_DEVELOPERS_URL = "https://unsplash.com/developers"
 UNSPLASH_SEARCH_URL = "https://api.unsplash.com/search/photos"
 UNSPLASH_TOPICS_URL = "https://api.unsplash.com/topics"
+WALLPAPER_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
+    ' fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+    '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 4-4 3 3 5-6 5 6"/></svg>'
+)
+OPEN_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
+    ' fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M14 5h5v5M19 5l-9 9"/><path d="M13 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7"/></svg>'
+)
+
 APP_DIR_NAME = "Wox.Plugin.Unsplash"
 DEFAULT_RESULTS_PER_PAGE = 12
 FEATURED_REFRESH_INTERVAL_SECONDS = 30 * 60
@@ -595,7 +606,7 @@ class UnsplashPlugin(Plugin):
             actions=[
                 ResultAction(
                     name="i18n:action_set_wallpaper",
-                    icon=WoxImage.new_relative("images/app.png"),
+                    icon=WoxImage.new_svg(WALLPAPER_SVG),
                     is_default=True,
                     prevent_hide_after_action=True,
                     action=self.set_wallpaper,
@@ -607,7 +618,7 @@ class UnsplashPlugin(Plugin):
                 ),
                 ResultAction(
                     name="i18n:action_open_unsplash",
-                    icon=WoxImage.new_theme("open"),
+                    icon=WoxImage.new_svg(OPEN_SVG),
                     action=self.open_unsplash,
                     context_data={
                         "photo_url": photo_url,
